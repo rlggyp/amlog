@@ -1,0 +1,415 @@
+use crate::config::AppConfig;
+use crate::db::{
+    count_incidents as count_incidents_db, query_active_incidents, query_incident_history,
+    query_incident_stream, resolve_incident_by_webhook, upsert_firing_incident,
+};
+use crate::error::AppError;
+use crate::models::AlertmanagerWebhookPayload;
+use crate::utils::{
+    escape_csv_cell, extract_alert_name, fnv1a_label_fingerprint, parse_rfc3339_to_epoch,
+    verify_bearer_token,
+};
+use axum::{
+    extract::{Query, Request, State},
+    http::{header, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: SqlitePool,
+    pub config: Arc<AppConfig>,
+}
+
+pub async fn healthz(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
+    sqlx::query("SELECT 1")
+        .execute(&state.pool)
+        .await
+        .map_err(AppError::Database)?;
+
+    Ok((StatusCode::OK, Json(json!({ "status": "ok" }))))
+}
+
+#[derive(Clone, Copy)]
+pub enum TokenScope {
+    Webhook,
+    Api,
+}
+
+pub async fn bearer_auth(
+    scope: TokenScope,
+    state: AppState,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let expected = match scope {
+        TokenScope::Webhook => &state.config.webhook_auth_token_hash,
+        TokenScope::Api => &state.config.api_auth_token_hash,
+    };
+    let Some(expected_hash) = expected else {
+        return Ok(next.run(req).await);
+    };
+
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|val| val.to_str().ok());
+
+    match auth_header {
+        Some(header_val) if header_val.starts_with("Bearer ") => {
+            let incoming_token = header_val.trim_start_matches("Bearer ").trim();
+            if verify_bearer_token(incoming_token, expected_hash) {
+                Ok(next.run(req).await)
+            } else {
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(
+                        json!({ "status": "error", "message": "Unauthorized: Invalid Bearer token" }),
+                    ),
+                ))
+            }
+        }
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(
+                json!({ "status": "error", "message": "Unauthorized: Missing Bearer token in Authorization header" }),
+            ),
+        )),
+    }
+}
+
+pub async fn webhook_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    bearer_auth(TokenScope::Webhook, state, req, next).await
+}
+
+pub async fn api_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    bearer_auth(TokenScope::Api, state, req, next).await
+}
+
+pub async fn webhook_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<AlertmanagerWebhookPayload>,
+) -> Result<impl IntoResponse, AppError> {
+    tracing::debug!(
+        "[WEBHOOK DEBUG] Incoming payload: status='{}', alert_count={}",
+        payload.status,
+        payload.alerts.len()
+    );
+
+    // One transaction per payload: a failure mid-way rolls back, so Alertmanager's retry is clean.
+    let mut tx = state.pool.begin().await?;
+    for (idx, alert) in payload.alerts.iter().enumerate() {
+        let alertname = extract_alert_name(&alert.labels);
+        let instance = alert.labels.get("instance").cloned().unwrap_or_default();
+        let job = alert.labels.get("job").cloned().unwrap_or_default();
+
+        // Always compute FNV-1a from labels to stay consistent with reconciler.
+        // AM v0.27 uses the same algorithm, but we don't rely on that assumption.
+        let fp = fnv1a_label_fingerprint(&alert.labels);
+
+        let starts_at = match parse_rfc3339_to_epoch(&alert.starts_at) {
+            Ok(ts) => ts,
+            Err(e) => {
+                tracing::warn!(
+                    alertname = %alertname,
+                    raw_timestamp = %alert.starts_at,
+                    "Skipping webhook alert with invalid starts_at: {:?}", e
+                );
+                continue;
+            }
+        };
+
+        let labels_json = serde_json::to_string(&alert.labels).unwrap_or_else(|_| "{}".to_string());
+        let annotations_json = serde_json::to_string(&alert.annotations).ok();
+
+        tracing::debug!(
+            "[WEBHOOK DEBUG] Alert #{}: status='{}', alertname='{}', instance='{}', job='{}', fp='{}', labels={}",
+            idx + 1,
+            alert.status,
+            alertname,
+            instance,
+            job,
+            fp,
+            labels_json
+        );
+
+        if alert.status.eq_ignore_ascii_case("firing") {
+            upsert_firing_incident(
+                &mut tx,
+                &fp,
+                &alertname,
+                &instance,
+                &job,
+                starts_at,
+                &labels_json,
+                annotations_json.as_deref(),
+            )
+            .await?;
+        } else if alert.status.eq_ignore_ascii_case("resolved") {
+            let now = chrono::Utc::now().timestamp();
+            let ends_at = match alert.ends_at.as_deref() {
+                Some(ts) => match parse_rfc3339_to_epoch(ts) {
+                    Ok(epoch) if epoch > 0 => epoch,
+                    // epoch <= 0 is Alertmanager's zero time (0001-01-01): treat as absent
+                    Ok(_) => now,
+                    Err(e) => {
+                        tracing::warn!(
+                            alertname = %alertname,
+                            raw_timestamp = %ts,
+                            "Invalid ends_at timestamp, falling back to now: {:?}", e
+                        );
+                        now
+                    }
+                },
+                None => now,
+            };
+
+            resolve_incident_by_webhook(
+                &mut tx,
+                &fp,
+                &alertname,
+                &instance,
+                &job,
+                starts_at,
+                ends_at,
+                &labels_json,
+                annotations_json.as_deref(),
+            )
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "status": "success", "message": "Alerts processed" })),
+    ))
+}
+
+pub async fn get_active_incidents(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, AppError> {
+    let incidents = query_active_incidents(&state.pool).await?;
+    let count = incidents.len();
+
+    Ok(Json(json!({
+        "status": "success",
+        "count": count,
+        "data": incidents
+    })))
+}
+
+pub async fn count_incidents(
+    State(state): State<AppState>,
+    Query(raw_params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut grouped_params: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in raw_params {
+        grouped_params.entry(k).or_default().push(v);
+    }
+
+    let count = count_incidents_db(&state.pool, &grouped_params).await?;
+
+    Ok(Json(json!({
+        "status": "success",
+        "count": count
+    })))
+}
+
+pub async fn get_incident_history(
+    State(state): State<AppState>,
+    Query(raw_params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut grouped_params: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in raw_params {
+        grouped_params.entry(k).or_default().push(v);
+    }
+
+    let view = grouped_params
+        .get("view")
+        .and_then(|v| v.first())
+        .map(|v| v.as_str())
+        .unwrap_or("grouped");
+
+    if view == "stream" {
+        let events = query_incident_stream(&state.pool, &grouped_params).await?;
+        return Ok(Json(json!({
+            "status": "success",
+            "count": events.len(),
+            "data": events
+        })));
+    }
+
+    if view != "grouped" {
+        return Err(AppError::Validation(
+            "Invalid view parameter. Allowed values: grouped, stream".to_string(),
+        ));
+    }
+
+    let incidents = query_incident_history(&state.pool, &grouped_params).await?;
+    let count = incidents.len();
+
+    Ok(Json(json!({
+        "status": "success",
+        "count": count,
+        "data": incidents
+    })))
+}
+
+pub async fn export_incidents_csv(
+    State(state): State<AppState>,
+    Query(raw_params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut grouped_params: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in raw_params {
+        grouped_params.entry(k).or_default().push(v);
+    }
+
+    let custom_labels: Vec<String> = grouped_params
+        .get("labels")
+        .map(|vals| {
+            vals.iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let custom_annotations: Vec<String> = grouped_params
+        .get("annotations")
+        .map(|vals| {
+            vals.iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let incidents = query_incident_history(&state.pool, &grouped_params).await?;
+
+    let mut csv_output = String::new();
+
+    let mut headers = vec![
+        "id".to_string(),
+        "fingerprint".to_string(),
+        "alertname".to_string(),
+        "instance".to_string(),
+        "job".to_string(),
+        "state".to_string(),
+        "starts_at".to_string(),
+        "ends_at".to_string(),
+        "duration_seconds".to_string(),
+        "resolved_by".to_string(),
+    ];
+    for l in &custom_labels {
+        headers.push(l.clone());
+    }
+    for a in &custom_annotations {
+        headers.push(a.clone());
+    }
+
+    csv_output.push_str(
+        &headers
+            .iter()
+            .map(|h| escape_csv_cell(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    csv_output.push('\n');
+
+    for inc in &incidents {
+        let mut row = Vec::with_capacity(headers.len());
+        row.push(inc.id.to_string());
+        row.push(escape_csv_cell(&inc.fingerprint));
+        row.push(escape_csv_cell(&inc.alertname));
+        row.push(escape_csv_cell(&inc.instance));
+        row.push(escape_csv_cell(&inc.job));
+        row.push(escape_csv_cell(&inc.state));
+        row.push(inc.starts_at.to_string());
+        row.push(inc.ends_at.map(|v| v.to_string()).unwrap_or_default());
+        row.push(
+            inc.duration_seconds
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        row.push(
+            inc.resolved_by
+                .as_deref()
+                .map(escape_csv_cell)
+                .unwrap_or_default(),
+        );
+
+        for label_key in &custom_labels {
+            let val = inc
+                .labels
+                .get(label_key)
+                .and_then(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(s.to_string())
+                    } else if !v.is_null() {
+                        Some(v.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            row.push(escape_csv_cell(&val));
+        }
+
+        for ann_key in &custom_annotations {
+            let val = inc
+                .annotations
+                .as_ref()
+                .and_then(|anns| {
+                    anns.get(ann_key).and_then(|v| {
+                        if let Some(s) = v.as_str() {
+                            Some(s.to_string())
+                        } else if !v.is_null() {
+                            Some(v.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            row.push(escape_csv_cell(&val));
+        }
+
+        csv_output.push_str(&row.join(","));
+        csv_output.push('\n');
+    }
+
+    let timestamp = chrono::Utc::now().timestamp();
+    let content_disposition = format!(
+        "attachment; filename=\"incidents_export_{}.csv\"",
+        timestamp
+    );
+
+    let mut headers_map = axum::http::HeaderMap::new();
+    headers_map.insert(
+        header::CONTENT_TYPE,
+        "text/csv; charset=utf-8".parse().unwrap(),
+    );
+    if let Ok(val) = content_disposition.parse() {
+        headers_map.insert(header::CONTENT_DISPOSITION, val);
+    }
+
+    Ok((headers_map, csv_output))
+}
