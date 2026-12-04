@@ -197,9 +197,9 @@ pub async fn get_all_firing_fingerprints(
     Ok(rows)
 }
 
-pub async fn resolve_zombie(pool: &SqlitePool, fingerprint: &str) -> Result<(), sqlx::Error> {
+pub async fn resolve_zombie(pool: &SqlitePool, fingerprint: &str) -> Result<u64, sqlx::Error> {
     let now = Utc::now().timestamp();
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE alert_incidents
         SET state = 'RESOLVED',
@@ -217,7 +217,17 @@ pub async fn resolve_zombie(pool: &SqlitePool, fingerprint: &str) -> Result<(), 
     .execute(pool)
     .await?;
 
-    Ok(())
+    Ok(result.rows_affected())
+}
+
+pub async fn count_incidents_by_state(pool: &SqlitePool) -> Result<(i64, i64), sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT state, COUNT(*) FROM alert_incidents GROUP BY state",
+    )
+    .fetch_all(pool)
+    .await?;
+    let get = |s: &str| rows.iter().find(|(st, _)| st == s).map_or(0, |(_, n)| *n);
+    Ok((get("FIRING"), get("RESOLVED")))
 }
 
 pub async fn query_active_incidents(

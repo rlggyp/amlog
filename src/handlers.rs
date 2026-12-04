@@ -1,9 +1,11 @@
 use crate::config::AppConfig;
 use crate::db::{
-    count_incidents as count_incidents_db, query_active_incidents, query_incident_history,
-    query_incident_stream, resolve_incident_by_webhook, upsert_firing_incident,
+    count_incidents as count_incidents_db, count_incidents_by_state, query_active_incidents,
+    query_incident_history, query_incident_stream, resolve_incident_by_webhook,
+    upsert_firing_incident,
 };
 use crate::error::AppError;
+use crate::metrics::{ActionLabels, CodeLabels, Metrics, StateLabels, OPENMETRICS_CONTENT_TYPE};
 use crate::models::AlertmanagerWebhookPayload;
 use crate::utils::{
     escape_csv_cell, extract_alert_name, fnv1a_label_fingerprint, parse_rfc3339_to_epoch,
@@ -25,6 +27,7 @@ use std::sync::Arc;
 pub struct AppState {
     pub pool: SqlitePool,
     pub config: Arc<AppConfig>,
+    pub metrics: Arc<Metrics>,
 }
 
 pub async fn healthz(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
@@ -34,6 +37,28 @@ pub async fn healthz(State(state): State<AppState>) -> Result<impl IntoResponse,
         .map_err(AppError::Database)?;
 
     Ok((StatusCode::OK, Json(json!({ "status": "ok" }))))
+}
+
+pub async fn webhook_metrics_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let res = next.run(req).await;
+    let code = res.status().as_u16().to_string();
+    state.metrics.webhook_requests.get_or_create(&CodeLabels { code }).inc();
+    res
+}
+
+pub async fn metrics_handler(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+    let (firing, resolved) = count_incidents_by_state(&state.pool).await.map_err(|e| {
+        tracing::error!("metrics: count incidents failed: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    state.metrics.incidents.get_or_create(&StateLabels { state: "FIRING".into() }).set(firing);
+    state.metrics.incidents.get_or_create(&StateLabels { state: "RESOLVED".into() }).set(resolved);
+    let body = state.metrics.encode().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(([(header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)], body))
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +137,8 @@ pub async fn webhook_handler(
 
     // One transaction per payload: a failure mid-way rolls back, so Alertmanager's retry is clean.
     let mut tx = state.pool.begin().await?;
+    // Counted locally and only recorded after commit, so a rolled-back retry is not double counted.
+    let (mut firing, mut resolved, mut skipped, mut ignored) = (0u64, 0u64, 0u64, 0u64);
     for (idx, alert) in payload.alerts.iter().enumerate() {
         let alertname = extract_alert_name(&alert.labels);
         let instance = alert.labels.get("instance").cloned().unwrap_or_default();
@@ -129,6 +156,7 @@ pub async fn webhook_handler(
                     raw_timestamp = %alert.starts_at,
                     "Skipping webhook alert with invalid starts_at: {:?}", e
                 );
+                skipped += 1;
                 continue;
             }
         };
@@ -159,6 +187,7 @@ pub async fn webhook_handler(
                 annotations_json.as_deref(),
             )
             .await?;
+            firing += 1;
         } else if alert.status.eq_ignore_ascii_case("resolved") {
             let now = chrono::Utc::now().timestamp();
             let ends_at = match alert.ends_at.as_deref() {
@@ -190,10 +219,17 @@ pub async fn webhook_handler(
                 annotations_json.as_deref(),
             )
             .await?;
+            resolved += 1;
+        } else {
+            ignored += 1;
         }
     }
 
     tx.commit().await?;
+
+    for (action, n) in [("firing", firing), ("resolved", resolved), ("skipped", skipped), ("ignored", ignored)] {
+        state.metrics.webhook_alerts_processed.get_or_create(&ActionLabels { action: action.into() }).inc_by(n);
+    }
 
     Ok((
         StatusCode::OK,

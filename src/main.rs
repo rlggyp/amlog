@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod error;
 mod handlers;
+mod metrics;
 mod models;
 mod reconciler;
 mod utils;
@@ -20,8 +21,10 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use crate::config::{AppConfig, DEFAULT_SERVER_PORT};
 use crate::handlers::{
     api_auth_middleware, count_incidents, export_incidents_csv, get_active_incidents,
-    get_incident_history, healthz, webhook_auth_middleware, webhook_handler, AppState,
+    get_incident_history, healthz, metrics_handler, webhook_auth_middleware,
+    webhook_handler, webhook_metrics_middleware, AppState,
 };
+use crate::metrics::Metrics;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,16 +49,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .timeout(Duration::from_secs(10))
         .build()?;
 
+    let metrics = Arc::new(Metrics::default());
+
     // Detached: the reconciler supervises itself and never takes the HTTP server down.
     tokio::spawn(reconciler::start_reconciler(
         pool.clone(),
         config.clone(),
         client.clone(),
+        metrics.clone(),
     ));
 
     let app_state = AppState {
         pool: pool.clone(),
         config: config.clone(),
+        metrics: metrics.clone(),
     };
 
     let app = build_router(app_state);
@@ -85,6 +92,11 @@ pub fn build_router(app_state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             webhook_auth_middleware,
+        ))
+        // Outermost layer, so 401s from the auth layer are counted too.
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            webhook_metrics_middleware,
         ));
 
     let api_router = Router::new()
@@ -92,6 +104,7 @@ pub fn build_router(app_state: AppState) -> Router {
         .route("/api/incidents/count", get(count_incidents))
         .route("/api/incidents/history", get(get_incident_history))
         .route("/api/incidents/export/csv", get(export_incidents_csv))
+        .route("/metrics", get(metrics_handler))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             api_auth_middleware,
@@ -181,6 +194,7 @@ mod tests {
         let app = build_router(AppState {
             pool,
             config: Arc::new(config),
+            metrics: Arc::new(Metrics::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -237,5 +251,118 @@ mod tests {
             .await,
             401
         );
+    }
+
+    async fn scrape(c: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::Response {
+        let req = c.get(format!("{url}/metrics"));
+        let req = match token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        };
+        req.send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_metrics_requires_api_token() {
+        let url = spawn_app(&[("API_AUTH_TOKEN", "api-secret")]).await;
+        let c = reqwest::Client::new();
+        assert_eq!(scrape(&c, &url, None).await.status().as_u16(), 401);
+        let ok = scrape(&c, &url, Some("api-secret")).await;
+        assert_eq!(ok.status().as_u16(), 200);
+        assert_eq!(
+            ok.headers()["content-type"],
+            "application/openmetrics-text; version=1.0.0; charset=utf-8"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metrics_open_without_api_token() {
+        let url = spawn_app(&[]).await;
+        let c = reqwest::Client::new();
+        assert_eq!(scrape(&c, &url, None).await.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_webhook_updates_metrics() {
+        let url = spawn_app(&[("WEBHOOK_AUTH_TOKEN", "hook-secret")]).await;
+        let c = reqwest::Client::new();
+        let body = json!({
+            "status": "firing",
+            "alerts": [{
+                "status": "firing",
+                "labels": { "alertname": "Metric", "instance": "h1", "job": "j" },
+                "annotations": {},
+                "startsAt": "2026-01-01T00:00:00Z"
+            }]
+        });
+        assert_eq!(
+            status(
+                c.post(format!("{url}/api/webhook"))
+                    .bearer_auth("hook-secret")
+                    .json(&body)
+            )
+            .await,
+            200
+        );
+
+        let text = scrape(&c, &url, None).await.text().await.unwrap();
+        assert!(text.contains("amlog_webhook_requests_total{code=\"200\"} 1"), "{text}");
+        assert!(text.contains("amlog_webhook_alerts_processed_total{action=\"firing\"} 1"), "{text}");
+        assert!(text.contains("amlog_incidents{state=\"FIRING\"} 1"), "{text}");
+        assert!(text.ends_with("# EOF\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_webhook_bad_token_counted() {
+        let url = spawn_app(&[("WEBHOOK_AUTH_TOKEN", "hook-secret")]).await;
+        let c = reqwest::Client::new();
+        let body = json!({ "status": "firing", "alerts": [] });
+        assert_eq!(status(c.post(format!("{url}/api/webhook")).json(&body)).await, 401);
+
+        let text = scrape(&c, &url, None).await.text().await.unwrap();
+        assert!(text.contains("amlog_webhook_requests_total{code=\"401\"} 1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_webhook_all_alert_actions_and_resolved_gauge() {
+        let url = spawn_app(&[("WEBHOOK_AUTH_TOKEN", "hook-secret")]).await;
+        let c = reqwest::Client::new();
+        let hook = format!("{url}/api/webhook");
+        let alert = |status: &str, name: &str, starts: &str| {
+            json!({
+                "status": status,
+                "labels": { "alertname": name, "instance": "h1", "job": "j" },
+                "annotations": {},
+                "startsAt": starts,
+            })
+        };
+        // firing ok; firing with bad startsAt -> skipped; unknown status -> ignored
+        let first = json!({ "status": "firing", "alerts": [
+            alert("firing", "Ok", "2026-01-01T00:00:00Z"),
+            alert("firing", "BadTime", "not-a-time"),
+            alert("unknown", "Weird", "2026-01-01T00:00:00Z"),
+        ]});
+        // resolve the first alert (same startsAt, so it updates the same row)
+        let second = json!({ "status": "resolved", "alerts": [
+            alert("resolved", "Ok", "2026-01-01T00:00:00Z"),
+        ]});
+        for body in [&first, &second] {
+            assert_eq!(
+                status(c.post(&hook).bearer_auth("hook-secret").json(body)).await,
+                200
+            );
+        }
+
+        let text = scrape(&c, &url, None).await.text().await.unwrap();
+        for line in [
+            "amlog_webhook_alerts_processed_total{action=\"firing\"} 1",
+            "amlog_webhook_alerts_processed_total{action=\"resolved\"} 1",
+            "amlog_webhook_alerts_processed_total{action=\"skipped\"} 1",
+            "amlog_webhook_alerts_processed_total{action=\"ignored\"} 1",
+            "amlog_incidents{state=\"FIRING\"} 0",
+            "amlog_incidents{state=\"RESOLVED\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}`:\n{text}");
+        }
     }
 }

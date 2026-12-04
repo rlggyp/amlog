@@ -91,7 +91,7 @@ Runs every `RECONCILE_INTERVAL_SECS` (first sweep 15 s after boot) and queries A
 
 ## HTTP API
 
-Responses are JSON with `status` (`success` or `error`), except CSV export. When configured, send `Authorization: Bearer <token>`: `WEBHOOK_AUTH_TOKEN` for `/api/webhook`, `API_AUTH_TOKEN` for `/api/incidents/*`. Examples assume `BASE=http://localhost:12000`.
+Responses are JSON with `status` (`success` or `error`), except CSV export and `/metrics`. When configured, send `Authorization: Bearer <token>`: `WEBHOOK_AUTH_TOKEN` for `/api/webhook`, `API_AUTH_TOKEN` for `/api/incidents/*`. Examples assume `BASE=http://localhost:12000`.
 
 ### `GET /healthz`
 
@@ -173,6 +173,38 @@ Streams `text/csv` as `incidents_export_<unix>.csv`, using the same filters as `
 
 ```sh
 curl -s -o incidents.csv "$BASE/api/incidents/export/csv?state=RESOLVED&labels=branch,severity&annotations=summary&limit=500"
+```
+
+### `GET /metrics`
+
+Prometheus metrics in OpenMetrics text format. Requires Bearer `API_AUTH_TOKEN` when set, same as `/api/incidents/*`.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `amlog_webhook_requests_total` | counter | `code` (HTTP status) | Webhook requests, including 401 and 4xx rejections |
+| `amlog_webhook_alerts_processed_total` | counter | `action`: `firing`, `resolved`, `skipped`, `ignored` | Alerts in committed webhook payloads |
+| `amlog_reconciler_sweeps_total` | counter | `status`: `success`, `error` | Reconciler sweeps |
+| `amlog_reconciler_zombies_resolved_total` | counter | | Stale FIRING incidents closed by the reconciler |
+| `amlog_reconciler_last_success_timestamp_seconds` | gauge | | Unix time of the last successful sweep (`0` before the first) |
+| `amlog_incidents` | gauge | `state`: `FIRING`, `RESOLVED` | Incident rows in the database, read at scrape time |
+
+Scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: amlog
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["amlog:12000"]
+    authorization:
+      credentials: "<API_AUTH_TOKEN>"   # remove this block if API_AUTH_TOKEN is unset
+```
+
+Example alert for a stalled reconciler (the `> 0` guard skips the period before the first sweep):
+
+```promql
+amlog_reconciler_last_success_timestamp_seconds > 0
+  and (time() - amlog_reconciler_last_success_timestamp_seconds > 300)
 ```
 
 ## Filter Syntax
