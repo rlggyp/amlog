@@ -7,6 +7,7 @@ Incident history for Prometheus Alertmanager. Receives Alertmanager webhooks, st
 - Stores firing and resolved alert episodes with full labels and annotations in SQLite.
 - Filterable read API with `grouped` and chronological `stream` views. Supports OR (`|`), negation (`!`), and arbitrary `label.*` / `annotation.*` queries.
 - CSV export with dynamic label/annotation columns and spreadsheet formula escaping.
+- Embedded Web UI at `/` with a visual filter builder, autocomplete, history paging, stream view, and CSV export.
 - Background reconciler that closes stale incidents while keeping silenced and inhibited alerts open.
 - Optional Bearer token authentication for webhook ingestion and read endpoints.
 
@@ -34,7 +35,7 @@ cargo test
 | `SERVER_HOST` | No | `0.0.0.0` | Bind address. |
 | `SERVER_PORT` | No | `12000` | Bind port. |
 | `WEBHOOK_AUTH_TOKEN` | No | unset | Bearer token required on `POST /api/webhook`. Unset = no auth. |
-| `API_AUTH_TOKEN` | No | unset | Bearer token required on `/api/incidents/*`. Unset = no auth. |
+| `API_AUTH_TOKEN` | No | unset | Bearer token required on `/api/incidents/*`, `/api/metadata/*`, and `/metrics`. Unset = no auth. |
 | `RECONCILE_INTERVAL_SECS` | No | `60` | Reconciler sweep interval. |
 | `RECONCILE_GRACE_PERIOD_SECS` | No | `180` | Minimum age since `last_seen_at` before auto-resolving. |
 | `RUST_LOG` | No | `info,amlog=debug` | Tracing filter. |
@@ -91,11 +92,41 @@ Runs every `RECONCILE_INTERVAL_SECS` (first sweep 15 s after boot) and queries A
 
 ## HTTP API
 
-Responses are JSON with `status` (`success` or `error`), except CSV export and `/metrics`. When configured, send `Authorization: Bearer <token>`: `WEBHOOK_AUTH_TOKEN` for `/api/webhook`, `API_AUTH_TOKEN` for `/api/incidents/*`. Examples assume `BASE=http://localhost:12000`.
+Responses are JSON with `status` (`success` or `error`), except CSV export and `/metrics`. When configured, send `Authorization: Bearer <token>`: `WEBHOOK_AUTH_TOKEN` for `/api/webhook`, `API_AUTH_TOKEN` for `/api/incidents/*`, `/api/metadata/*`, and `/metrics`. Examples assume `BASE=http://localhost:12000`.
 
 ### `GET /healthz`
 
 Unauthenticated DB liveness check (`SELECT 1`). Returns `200` (`{"status":"ok"}`) or `500`.
+
+### Web UI
+
+`GET /` serves the embedded UI without auth; assets live at `/assets/app.js`, `/assets/query.js`, and `/assets/style.css`. All API calls still need `API_AUTH_TOKEN`, so on the first `401` the UI asks for the token and stores it in `localStorage`. The filter bar builds the same query parameters as the read API.
+
+### `GET /api/metadata/keys`
+
+Returns the filterable columns plus distinct label and annotation keys:
+
+```json
+{"keys":["alertname","instance","job","state","resolved_by","label.severity","annotation.summary"]}
+```
+
+- `state=FIRING` ignores `from`/`to`.
+- Otherwise `from` defaults to `now - 7d` and `to` to `now`; `state=RESOLVED` narrows the same window.
+
+### `GET /api/metadata/values`
+
+Returns distinct values for one key:
+
+```json
+{"key":"label.severity","values":["critical","info","warning"]}
+```
+
+| Parameter | Description |
+| --- | --- |
+| `key` | Required. `alertname`, `instance`, `job`, `state`, `resolved_by`, `label.<k>`, or `annotation.<k>`. |
+| `q` | Optional substring filter; ASCII case-insensitive. |
+| `limit` | Clamped to `1..200`, default `50`. |
+| `state`, `from`, `to` | Same window rule as `/api/metadata/keys`. |
 
 ### `POST /api/webhook`
 

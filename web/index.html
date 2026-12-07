@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Amlog</title>
+    <link rel="stylesheet" href="/assets/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>amlog</h1>
+        <nav class="segmented tabs" aria-label="Views">
+          <button id="tab-active" class="tab" type="button" aria-pressed="false">Active Firing</button>
+          <button id="tab-history" class="tab" type="button" aria-pressed="false">History</button>
+        </nav>
+        <div class="topbar-end">
+          <button id="token-btn" type="button" class="ghost" hidden>API token</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section id="history-controls">
+        <div id="searchbox" class="searchbox">
+          <svg class="icon search-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm9 16-4.3-4.3" /></svg>
+          <div id="pills" class="pills"></div>
+          <div class="smart">
+            <input id="smart-input" type="text" placeholder="Filter by key=value" autocomplete="off" aria-label="Add filter" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="suggest" aria-describedby="smart-error" />
+            <ul id="suggest" class="suggest" role="listbox" aria-label="Suggestions" hidden></ul>
+          </div>
+          <button id="clear-all" type="button" class="clear-all" hidden>Clear all</button>
+          <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+        </div>
+        <p id="smart-error" class="smart-error" role="alert"></p>
+
+        <div id="toolbar" class="toolbar">
+          <div class="toolbar-group">
+            <div class="segmented" role="group" aria-label="Time range">
+              <button type="button" class="preset" data-range="1h">1h</button>
+              <button type="button" class="preset" data-range="6h">6h</button>
+              <button type="button" class="preset" data-range="24h">24h</button>
+              <button type="button" class="preset" data-range="7d">7d</button>
+              <button type="button" class="preset" data-range="30d">30d</button>
+            </div>
+            <div class="custom-wrap">
+              <button id="custom-toggle" type="button" aria-expanded="false" aria-controls="custom-popover">Custom range</button>
+              <div id="custom-popover" class="popover" hidden>
+                <div class="picker" id="picker-from">
+                  <div class="picker-head"><span>From</span><output class="picker-value">Not set</output></div>
+                  <div class="picker-nav">
+                    <button type="button" class="nav" data-step="-1" aria-label="Previous month"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg></button>
+                    <span class="month"></span>
+                    <button type="button" class="nav" data-step="1" aria-label="Next month"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg></button>
+                  </div>
+                  <div class="weekdays" aria-hidden="true"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+                  <div class="days"></div>
+                  <label class="time-field">Time <input class="time-input" type="text" inputmode="numeric" maxlength="5" placeholder="00:00" /></label>
+                </div>
+                <div class="picker" id="picker-to">
+                  <div class="picker-head"><span>To</span><output class="picker-value">Not set</output></div>
+                  <div class="picker-nav">
+                    <button type="button" class="nav" data-step="-1" aria-label="Previous month"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg></button>
+                    <span class="month"></span>
+                    <button type="button" class="nav" data-step="1" aria-label="Next month"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg></button>
+                  </div>
+                  <div class="weekdays" aria-hidden="true"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+                  <div class="days"></div>
+                  <label class="time-field">Time <input class="time-input" type="text" inputmode="numeric" maxlength="5" placeholder="23:59" /></label>
+                </div>
+                <div class="popover-actions">
+                  <button id="apply-custom" type="button">Apply</button>
+                </div>
+                <input id="custom-from" type="hidden" />
+                <input id="custom-to" type="hidden" />
+              </div>
+            </div>
+          </div>
+          <div class="toolbar-group">
+            <div class="segmented" role="group" aria-label="View">
+              <button type="button" id="view-grouped" class="view">Grouped</button>
+              <button type="button" id="view-stream" class="view">Stream</button>
+            </div>
+            <button id="open-csv" type="button" class="btn-icon">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+              Export CSV
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div id="status" class="status" role="status"></div>
+      <div id="table-wrap"></div>
+      <div class="meta">
+        <span id="showing"></span>
+        <span id="pager" class="pager">
+          <button id="prev" type="button">Prev</button>
+          <button id="next" type="button">Next</button>
+        </span>
+      </div>
+    </main>
+
+    <dialog id="token-dialog">
+      <form method="dialog" id="token-form">
+        <h2>API Token</h2>
+        <p>The API requires a bearer token.</p>
+        <label>Token
+          <input id="token-input" type="password" autocomplete="off" />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="token-cancel">Cancel</button>
+          <button type="submit" value="save">Save</button>
+          <button type="submit" value="clear" id="token-clear" class="link-danger">Remove token</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="csv-dialog">
+      <form method="dialog" id="csv-form">
+        <h2>Export CSV</h2>
+        <div class="csv-columns">
+          <fieldset>
+            <legend>Label columns</legend>
+            <div id="csv-labels" class="checkbox-list"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Annotation columns</legend>
+            <div id="csv-annotations" class="checkbox-list"></div>
+          </fieldset>
+        </div>
+        <div class="dialog-actions">
+          <button value="cancel">Cancel</button>
+          <button value="export" id="csv-export">Download</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

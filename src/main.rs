@@ -6,6 +6,7 @@ mod metrics;
 mod models;
 mod reconciler;
 mod utils;
+mod web;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -21,8 +22,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use crate::config::{AppConfig, DEFAULT_SERVER_PORT};
 use crate::handlers::{
     api_auth_middleware, count_incidents, export_incidents_csv, get_active_incidents,
-    get_incident_history, healthz, metrics_handler, webhook_auth_middleware,
-    webhook_handler, webhook_metrics_middleware, AppState,
+    get_incident_history, get_metadata_keys_handler, get_metadata_values_handler, healthz,
+    metrics_handler, webhook_auth_middleware, webhook_handler, webhook_metrics_middleware,
+    AppState,
 };
 use crate::metrics::Metrics;
 
@@ -104,6 +106,8 @@ pub fn build_router(app_state: AppState) -> Router {
         .route("/api/incidents/count", get(count_incidents))
         .route("/api/incidents/history", get(get_incident_history))
         .route("/api/incidents/export/csv", get(export_incidents_csv))
+        .route("/api/metadata/keys", get(get_metadata_keys_handler))
+        .route("/api/metadata/values", get(get_metadata_values_handler))
         .route("/metrics", get(metrics_handler))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
@@ -112,6 +116,10 @@ pub fn build_router(app_state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/", get(web::index))
+        .route("/assets/app.js", get(web::app_js))
+        .route("/assets/query.js", get(web::query_js))
+        .route("/assets/style.css", get(web::style_css))
         .merge(api_router)
         .merge(webhook_router)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -224,6 +232,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_metadata_routes_require_api_token() {
+        let url = spawn_app(&[("API_AUTH_TOKEN", "api-secret")]).await;
+        let c = reqwest::Client::new();
+        for path in ["/api/metadata/keys", "/api/metadata/values?key=alertname"] {
+            let req = format!("{url}{path}");
+            assert_eq!(status(c.get(&req)).await, 401, "{path}");
+            assert_eq!(
+                status(c.get(&req).bearer_auth("wrong")).await,
+                401,
+                "{path}"
+            );
+            assert_eq!(
+                status(c.get(&req).bearer_auth("api-secret")).await,
+                200,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_metadata_rejects_invalid_params() {
+        let url = spawn_app(&[]).await;
+        let c = reqwest::Client::new();
+        let cases = [
+            "/api/metadata/values?key=label.bad-key",
+            "/api/metadata/values?key=not_a_key",
+            "/api/metadata/keys?state=BROKEN",
+            "/api/metadata/values?key=alertname&state=BROKEN",
+            "/api/metadata/keys?from=nope",
+            "/api/metadata/values?key=alertname&to=1.5",
+            "/api/metadata/values?key=alertname&limit=abc",
+        ];
+        for path in cases {
+            assert_eq!(status(c.get(format!("{url}{path}"))).await, 400, "{path}");
+        }
+        let ok = c
+            .get(format!("{url}/api/metadata/values?key=alertname"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status().as_u16(), 200);
+        let body: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(body["values"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn test_static_web_routes_are_open_and_bounded() {
+        let url = spawn_app(&[("API_AUTH_TOKEN", "api-secret")]).await;
+        let c = reqwest::Client::new();
+
+        let index = c.get(format!("{url}/")).send().await.unwrap();
+        assert_eq!(index.status().as_u16(), 200);
+        assert_eq!(index.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(index.headers()["cache-control"], "no-cache");
+        assert_eq!(
+            index.headers()["content-security-policy"],
+            "default-src 'self'"
+        );
+
+        for (path, content_type) in [
+            ("/assets/app.js", "text/javascript; charset=utf-8"),
+            ("/assets/query.js", "text/javascript; charset=utf-8"),
+            ("/assets/style.css", "text/css; charset=utf-8"),
+        ] {
+            let res = c.get(format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(res.status().as_u16(), 200, "{path}");
+            assert_eq!(res.headers()["content-type"], content_type, "{path}");
+            assert_eq!(res.headers()["cache-control"], "no-cache", "{path}");
+            assert_eq!(
+                res.headers()["content-security-policy"],
+                "default-src 'self'",
+                "{path}"
+            );
+        }
+
+        assert_eq!(status(c.get(format!("{url}/assets/unknown.js"))).await, 404);
+    }
+
+    #[tokio::test]
     async fn test_webhook_token_gates_webhook_only() {
         let url = spawn_app(&[
             ("WEBHOOK_AUTH_TOKEN", "hook-secret"),
@@ -306,9 +393,18 @@ mod tests {
         );
 
         let text = scrape(&c, &url, None).await.text().await.unwrap();
-        assert!(text.contains("amlog_webhook_requests_total{code=\"200\"} 1"), "{text}");
-        assert!(text.contains("amlog_webhook_alerts_processed_total{action=\"firing\"} 1"), "{text}");
-        assert!(text.contains("amlog_incidents{state=\"FIRING\"} 1"), "{text}");
+        assert!(
+            text.contains("amlog_webhook_requests_total{code=\"200\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("amlog_webhook_alerts_processed_total{action=\"firing\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("amlog_incidents{state=\"FIRING\"} 1"),
+            "{text}"
+        );
         assert!(text.ends_with("# EOF\n"), "{text}");
     }
 
@@ -317,10 +413,16 @@ mod tests {
         let url = spawn_app(&[("WEBHOOK_AUTH_TOKEN", "hook-secret")]).await;
         let c = reqwest::Client::new();
         let body = json!({ "status": "firing", "alerts": [] });
-        assert_eq!(status(c.post(format!("{url}/api/webhook")).json(&body)).await, 401);
+        assert_eq!(
+            status(c.post(format!("{url}/api/webhook")).json(&body)).await,
+            401
+        );
 
         let text = scrape(&c, &url, None).await.text().await.unwrap();
-        assert!(text.contains("amlog_webhook_requests_total{code=\"401\"} 1"), "{text}");
+        assert!(
+            text.contains("amlog_webhook_requests_total{code=\"401\"} 1"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

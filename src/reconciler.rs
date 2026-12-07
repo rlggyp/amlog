@@ -63,13 +63,23 @@ async fn sweep_loop(
         .await
         {
             Some(resolved) => {
-                metrics.reconciler_sweeps.get_or_create(&StatusLabels { status: "success".into() }).inc();
+                metrics
+                    .reconciler_sweeps
+                    .get_or_create(&StatusLabels {
+                        status: "success".into(),
+                    })
+                    .inc();
                 metrics.reconciler_zombies_resolved.inc_by(resolved);
                 metrics.reconciler_last_success.set(Utc::now().timestamp());
                 healthy.store(true, Ordering::Relaxed);
             }
             None => {
-                metrics.reconciler_sweeps.get_or_create(&StatusLabels { status: "error".into() }).inc();
+                metrics
+                    .reconciler_sweeps
+                    .get_or_create(&StatusLabels {
+                        status: "error".into(),
+                    })
+                    .inc();
             }
         }
     }
@@ -230,9 +240,14 @@ mod tests {
         }
 
         // grace 0 so the rows are eligible for the sweep
-        assert_eq!(sweep_once(&pool, &reqwest::Client::new(), &am, 0).await, Some(1));
+        assert_eq!(
+            sweep_once(&pool, &reqwest::Client::new(), &am, 0).await,
+            Some(1)
+        );
 
-        let active = query_active_incidents(&pool).await.unwrap();
+        let active = query_active_incidents(&pool, &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(active.len(), 1, "only the silenced alert may remain FIRING");
         assert_eq!(active[0].fingerprint, silenced_fp);
     }
@@ -295,7 +310,9 @@ mod tests {
         assert!(
             metrics
                 .reconciler_sweeps
-                .get_or_create(&StatusLabels { status: "success".into() })
+                .get_or_create(&StatusLabels {
+                    status: "success".into()
+                })
                 .get()
                 >= 1
         );
@@ -305,7 +322,9 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         run_sweeps_until(pool, "http://127.0.0.1:1", metrics.clone(), |m| {
             m.reconciler_sweeps
-                .get_or_create(&StatusLabels { status: "error".into() })
+                .get_or_create(&StatusLabels {
+                    status: "error".into(),
+                })
                 .get()
                 >= 1
         })
@@ -316,6 +335,9 @@ mod tests {
     async fn test_sweep_unreachable_returns_none() {
         let pool = init_db("sqlite::memory:").await.unwrap();
         // Port 1 on localhost is closed, so the connect fails fast.
-        assert_eq!(sweep_once(&pool, &reqwest::Client::new(), "http://127.0.0.1:1", 0).await, None);
+        assert_eq!(
+            sweep_once(&pool, &reqwest::Client::new(), "http://127.0.0.1:1", 0).await,
+            None
+        );
     }
 }

@@ -1,8 +1,8 @@
 use crate::config::AppConfig;
 use crate::db::{
-    count_incidents as count_incidents_db, count_incidents_by_state, query_active_incidents,
-    query_incident_history, query_incident_stream, resolve_incident_by_webhook,
-    upsert_firing_incident,
+    count_incidents as count_incidents_db, count_incidents_by_state, get_metadata_keys,
+    get_metadata_values, query_active_incidents, query_incident_history, query_incident_stream,
+    resolve_incident_by_webhook, upsert_firing_incident,
 };
 use crate::error::AppError;
 use crate::metrics::{ActionLabels, CodeLabels, Metrics, StateLabels, OPENMETRICS_CONTENT_TYPE};
@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -46,18 +47,39 @@ pub async fn webhook_metrics_middleware(
 ) -> Response {
     let res = next.run(req).await;
     let code = res.status().as_u16().to_string();
-    state.metrics.webhook_requests.get_or_create(&CodeLabels { code }).inc();
+    state
+        .metrics
+        .webhook_requests
+        .get_or_create(&CodeLabels { code })
+        .inc();
     res
 }
 
-pub async fn metrics_handler(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+pub async fn metrics_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
     let (firing, resolved) = count_incidents_by_state(&state.pool).await.map_err(|e| {
         tracing::error!("metrics: count incidents failed: {}", e);
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    state.metrics.incidents.get_or_create(&StateLabels { state: "FIRING".into() }).set(firing);
-    state.metrics.incidents.get_or_create(&StateLabels { state: "RESOLVED".into() }).set(resolved);
-    let body = state.metrics.encode().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .metrics
+        .incidents
+        .get_or_create(&StateLabels {
+            state: "FIRING".into(),
+        })
+        .set(firing);
+    state
+        .metrics
+        .incidents
+        .get_or_create(&StateLabels {
+            state: "RESOLVED".into(),
+        })
+        .set(resolved);
+    let body = state
+        .metrics
+        .encode()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(([(header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)], body))
 }
 
@@ -227,8 +249,19 @@ pub async fn webhook_handler(
 
     tx.commit().await?;
 
-    for (action, n) in [("firing", firing), ("resolved", resolved), ("skipped", skipped), ("ignored", ignored)] {
-        state.metrics.webhook_alerts_processed.get_or_create(&ActionLabels { action: action.into() }).inc_by(n);
+    for (action, n) in [
+        ("firing", firing),
+        ("resolved", resolved),
+        ("skipped", skipped),
+        ("ignored", ignored),
+    ] {
+        state
+            .metrics
+            .webhook_alerts_processed
+            .get_or_create(&ActionLabels {
+                action: action.into(),
+            })
+            .inc_by(n);
     }
 
     Ok((
@@ -239,8 +272,13 @@ pub async fn webhook_handler(
 
 pub async fn get_active_incidents(
     State(state): State<AppState>,
+    Query(raw_params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, AppError> {
-    let incidents = query_active_incidents(&state.pool).await?;
+    let mut grouped_params: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in raw_params {
+        grouped_params.entry(k).or_default().push(v);
+    }
+    let incidents = query_active_incidents(&state.pool, &grouped_params).await?;
     let count = incidents.len();
 
     Ok(Json(json!({
@@ -305,6 +343,61 @@ pub async fn get_incident_history(
         "count": count,
         "data": incidents
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MetadataKeysQuery {
+    pub state: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MetadataValuesQuery {
+    pub key: String,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+fn validate_metadata_state(state: Option<&str>) -> Result<(), AppError> {
+    match state {
+        None | Some("FIRING") | Some("RESOLVED") => Ok(()),
+        Some(other) => Err(AppError::Validation(format!(
+            "Invalid state parameter: {other}. Allowed values: FIRING, RESOLVED"
+        ))),
+    }
+}
+
+pub async fn get_metadata_keys_handler(
+    State(state): State<AppState>,
+    Query(params): Query<MetadataKeysQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    validate_metadata_state(params.state.as_deref())?;
+    let keys =
+        get_metadata_keys(&state.pool, params.state.as_deref(), params.from, params.to).await?;
+    Ok(Json(json!({ "keys": keys })))
+}
+
+pub async fn get_metadata_values_handler(
+    State(state): State<AppState>,
+    Query(params): Query<MetadataValuesQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    validate_metadata_state(params.state.as_deref())?;
+    let values = get_metadata_values(
+        &state.pool,
+        &params.key,
+        params.q.as_deref(),
+        params.state.as_deref(),
+        params.from,
+        params.to,
+        params.limit,
+    )
+    .await?
+    .ok_or_else(|| AppError::Validation(format!("Invalid key parameter: {}", params.key)))?;
+    Ok(Json(json!({ "key": params.key, "values": values })))
 }
 
 pub async fn export_incidents_csv(
