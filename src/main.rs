@@ -44,6 +44,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    // Unset or empty token means that route accepts unauthenticated requests. Allowed, but say so.
+    if config.webhook_auth_token_hash.is_none() {
+        tracing::warn!(
+            "WEBHOOK_AUTH_TOKEN is unset or empty: /api/webhook accepts unauthenticated requests"
+        );
+    }
+    if config.api_auth_token_hash.is_none() {
+        tracing::warn!("API_AUTH_TOKEN is unset or empty: /api/incidents/*, /api/metadata/*, and /metrics are unauthenticated");
+    }
+
     tracing::info!("Initializing SQLite database connection pool...");
     let pool = db::init_db(&config.database_url).await?;
 
@@ -208,6 +218,36 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn test_csv_export_keeps_all_rows_without_truncation_header() {
+        let url = spawn_app(&[]).await;
+        let c = reqwest::Client::new();
+        let alerts: Vec<_> = (0..1001)
+            .map(|i| {
+                json!({
+                    "status": "firing",
+                    "labels": { "alertname": "Csv", "instance": format!("h{i}"), "job": "j" },
+                    "annotations": {},
+                    "startsAt": "2026-01-01T00:00:00Z"
+                })
+            })
+            .collect();
+        let body = json!({ "status": "firing", "alerts": alerts });
+        assert_eq!(
+            status(c.post(format!("{url}/api/webhook")).json(&body)).await,
+            200
+        );
+
+        let res = c
+            .get(format!("{url}/api/incidents/export/csv"))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.headers().get("x-truncated").is_none());
+        // 1 header line + 1001 data lines
+        assert_eq!(res.text().await.unwrap().lines().count(), 1002);
     }
 
     async fn status(req: reqwest::RequestBuilder) -> u16 {

@@ -197,7 +197,7 @@ curl -s "$BASE/api/incidents/count?state=RESOLVED"
 
 ### `GET /api/incidents/export/csv`
 
-Streams `text/csv` as `incidents_export_<unix>.csv`, using the same filters as `grouped` history. At most `1000` rows per request; use `limit` and `offset` to page.
+Streams `text/csv` as `incidents_export_<unix>.csv`, using the same filters as `grouped` history. At most `100000` rows per request. If the export reaches that cap, the response carries `X-Truncated: true`; use `limit` and `offset` to page past it.
 
 - Extra columns: pass comma-separated keys with `labels=k1,k2` and `annotations=k1,k2`. Both parameters may repeat.
 - Cells starting with `=`, `+`, `-`, `@`, tab, or CR are prefixed with `'` to block formula injection.

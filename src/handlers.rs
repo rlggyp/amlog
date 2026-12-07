@@ -335,7 +335,7 @@ pub async fn get_incident_history(
         ));
     }
 
-    let incidents = query_incident_history(&state.pool, &grouped_params).await?;
+    let incidents = query_incident_history(&state.pool, &grouped_params, 1000).await?;
     let count = incidents.len();
 
     Ok(Json(json!({
@@ -400,6 +400,9 @@ pub async fn get_metadata_values_handler(
     Ok(Json(json!({ "key": params.key, "values": values })))
 }
 
+/// Export ceiling; a full export at this size is flagged with `X-Truncated: true`.
+const EXPORT_MAX_ROWS: i64 = 100_000;
+
 pub async fn export_incidents_csv(
     State(state): State<AppState>,
     Query(raw_params): Query<Vec<(String, String)>>,
@@ -431,7 +434,8 @@ pub async fn export_incidents_csv(
         })
         .unwrap_or_default();
 
-    let incidents = query_incident_history(&state.pool, &grouped_params).await?;
+    let incidents = query_incident_history(&state.pool, &grouped_params, EXPORT_MAX_ROWS).await?;
+    let truncated = incidents.len() as i64 >= EXPORT_MAX_ROWS;
 
     let mut csv_output = String::new();
 
@@ -540,5 +544,8 @@ pub async fn export_incidents_csv(
         headers_map.insert(header::CONTENT_DISPOSITION, val);
     }
 
+    if truncated {
+        headers_map.insert("x-truncated", "true".parse().unwrap());
+    }
     Ok((headers_map, csv_output))
 }

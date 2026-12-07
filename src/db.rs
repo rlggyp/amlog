@@ -110,6 +110,26 @@ pub async fn upsert_firing_incident(
     .execute(&mut *conn)
     .await?;
 
+    // A reconciler-closed episode that Alertmanager reports again comes back open. Webhook-closed
+    // episodes stay closed, and nothing reopens while a newer FIRING row holds the fingerprint.
+    sqlx::query(
+        r#"
+        UPDATE alert_incidents
+        SET state = 'FIRING', ends_at = NULL, duration_seconds = NULL,
+            resolved_by = NULL, last_seen_at = ?
+        WHERE fingerprint = ? AND starts_at = ? AND resolved_by = 'RECONCILER'
+          AND NOT EXISTS (
+            SELECT 1 FROM alert_incidents AS f WHERE f.fingerprint = ? AND f.state = 'FIRING'
+          )
+        "#,
+    )
+    .bind(now)
+    .bind(fingerprint)
+    .bind(starts_at)
+    .bind(fingerprint)
+    .execute(&mut *conn)
+    .await?;
+
     // Out-of-order older firing: absorbed into the newer open row, never a second FIRING row.
     sqlx::query(
         r#"
@@ -526,11 +546,14 @@ pub async fn count_incidents(
 pub async fn query_incident_history(
     pool: &SqlitePool,
     params: &HashMap<String, Vec<String>>,
+    max_limit: i64,
 ) -> Result<Vec<IncidentResponseItem>, sqlx::Error> {
     let mut qb = sqlx::QueryBuilder::new("SELECT * FROM alert_incidents WHERE 1=1");
     apply_incident_filters(&mut qb, params);
 
-    let limit = param_i64(params, "limit").unwrap_or(1000).clamp(1, 1000);
+    let limit = param_i64(params, "limit")
+        .unwrap_or(max_limit)
+        .clamp(1, max_limit);
     qb.push(" ORDER BY starts_at DESC LIMIT ").push_bind(limit);
 
     if let Some(offset) = param_i64(params, "offset") {
@@ -671,7 +694,7 @@ mod tests {
 
         let mut params = HashMap::new();
         params.insert("state".to_string(), vec!["RESOLVED".to_string()]);
-        let history = query_incident_history(&pool, &params).await.unwrap();
+        let history = query_incident_history(&pool, &params, 1000).await.unwrap();
         assert_eq!(history.len(), 1);
         // MAX(0, 990 - 1000) prevents negative duration
         assert_eq!(history[0].duration_seconds, Some(0));
@@ -715,7 +738,9 @@ mod tests {
             "alertname".to_string(),
             vec!["TestAlert|DiskFull".to_string()],
         );
-        let or_history = query_incident_history(&pool, &or_params).await.unwrap();
+        let or_history = query_incident_history(&pool, &or_params, 1000)
+            .await
+            .unwrap();
         assert_eq!(or_history.len(), 2);
         let or_count = count_incidents(&pool, &or_params).await.unwrap();
         assert_eq!(or_count, 2);
@@ -723,7 +748,9 @@ mod tests {
         // Negation on state: !RESOLVED -> should only return FIRING incident
         let mut not_params = HashMap::new();
         not_params.insert("state".to_string(), vec!["!RESOLVED".to_string()]);
-        let not_history = query_incident_history(&pool, &not_params).await.unwrap();
+        let not_history = query_incident_history(&pool, &not_params, 1000)
+            .await
+            .unwrap();
         assert_eq!(not_history.len(), 1);
         assert_eq!(not_history[0].alertname, "DiskFull");
         assert_eq!(not_history[0].state, "FIRING");
@@ -771,7 +798,7 @@ mod tests {
         resolved(&pool, "fp_dup", "Dup", 1000, 1100).await;
         resolved(&pool, "fp_dup", "Dup", 1000, 1100).await;
 
-        let all = query_incident_history(&pool, &HashMap::new())
+        let all = query_incident_history(&pool, &HashMap::new(), 1000)
             .await
             .unwrap();
         assert_eq!(all.len(), 1);
@@ -792,13 +819,52 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].starts_at, 2000);
 
-        let all = query_incident_history(&pool, &HashMap::new())
+        let all = query_incident_history(&pool, &HashMap::new(), 1000)
             .await
             .unwrap();
         assert_eq!(all.len(), 2);
         let old = all.iter().find(|i| i.starts_at == 1000).unwrap();
         assert_eq!(old.state, "RESOLVED");
         assert_eq!(old.ends_at, Some(2000));
+    }
+
+    #[tokio::test]
+    async fn test_reconciler_closed_episode_reopens_on_replay() {
+        let pool = init_db("sqlite::memory:").await.unwrap();
+        firing(&pool, "fp_zombie", "Zombie", 1000).await;
+        assert_eq!(resolve_zombie(&pool, "fp_zombie").await.unwrap(), 1);
+        firing(&pool, "fp_zombie", "Zombie", 1000).await;
+        let active = query_active_incidents(&pool, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].state, "FIRING");
+
+        // A webhook-closed episode must stay closed when the same firing replays.
+        firing(&pool, "fp_hook", "Hook", 2000).await;
+        resolved(&pool, "fp_hook", "Hook", 2000, 2100).await;
+        firing(&pool, "fp_hook", "Hook", 2000).await;
+        let hook_only = params(&[("alertname", "Hook")]);
+        assert!(query_active_incidents(&pool, &hook_only)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_history_max_limit_caps_rows() {
+        let pool = init_db("sqlite::memory:").await.unwrap();
+        for i in 0..1001 {
+            firing(&pool, &format!("fp_{i}"), "Many", 1000 + i).await;
+        }
+        let all = query_incident_history(&pool, &HashMap::new(), 100_000)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1001);
+        let capped = query_incident_history(&pool, &HashMap::new(), 1000)
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 1000);
     }
 
     #[tokio::test]
@@ -925,7 +991,7 @@ mod tests {
         );
 
         // Grouped history and count: only the still-open incident B.
-        let history = query_incident_history(&pool, &params).await.unwrap();
+        let history = query_incident_history(&pool, &params, 1000).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].alertname, "B");
         assert_eq!(count_incidents(&pool, &params).await.unwrap(), 1);
@@ -1043,7 +1109,7 @@ mod tests {
         assert_eq!(contradiction, 0);
 
         // Negated label keeps rows where the label is missing (NULL-inclusive).
-        let not_prod = query_incident_history(&pool, &params(&[("label.env", "!prod")]))
+        let not_prod = query_incident_history(&pool, &params(&[("label.env", "!prod")]), 1000)
             .await
             .unwrap();
         let mut got: Vec<&str> = not_prod.iter().map(|i| i.fingerprint.as_str()).collect();
@@ -1051,7 +1117,7 @@ mod tests {
         assert_eq!(got, ["fp_bb", "fp_other"]);
 
         // Negated OR excludes both values at once.
-        let not_two = query_incident_history(&pool, &params(&[("job", "!node|blackbox")]))
+        let not_two = query_incident_history(&pool, &params(&[("job", "!node|blackbox")]), 1000)
             .await
             .unwrap();
         assert_eq!(not_two.len(), 1);

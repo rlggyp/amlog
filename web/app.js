@@ -517,6 +517,15 @@ function setTab(tab) {
   refresh();
 }
 
+// A key missing from the cache may be new (an alert label that appeared after the cache
+// was filled), so refetch once before declaring it unknown.
+async function loadKeysFor(key) {
+  const keys = await loadKeys();
+  if (keys.includes(key)) return keys;
+  state.keysCache.delete(scopeCacheKey(state.tab, state.range));
+  return loadKeys();
+}
+
 async function loadKeys() {
   const cacheKey = scopeCacheKey(state.tab, state.range);
   if (state.keysCache.has(cacheKey)) return state.keysCache.get(cacheKey);
@@ -640,7 +649,7 @@ async function commitSmart() {
   if (!text.trim()) return;
   const input = parseInputState(text);
   try {
-    const keys = await loadKeys();
+    const keys = await loadKeysFor(input.stage === "key" ? input.keyQuery : input.key);
     if (input.stage === "key") {
       if (!keys.includes(input.keyQuery)) return showError(`Unknown key: ${input.keyQuery}`);
       smartInput.value = `${input.keyQuery}=`;
