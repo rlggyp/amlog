@@ -127,9 +127,7 @@ pub fn build_router(app_state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(web::index))
-        .route("/assets/app.js", get(web::app_js))
-        .route("/assets/query.js", get(web::query_js))
-        .route("/assets/style.css", get(web::style_css))
+        .route("/assets/{*path}", get(web::asset))
         .merge(api_router)
         .merge(webhook_router)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -331,14 +329,19 @@ mod tests {
             "default-src 'self'"
         );
 
-        for (path, content_type) in [
-            ("/assets/app.js", "text/javascript; charset=utf-8"),
-            ("/assets/query.js", "text/javascript; charset=utf-8"),
-            ("/assets/style.css", "text/css; charset=utf-8"),
-        ] {
-            let res = c.get(format!("{url}{path}")).send().await.unwrap();
+        let assets: Vec<String> = web::asset_paths()
+            .into_iter()
+            .filter(|p| p.starts_with("assets/"))
+            .collect();
+        assert!(!assets.is_empty(), "embedded web build has no assets");
+        for path in assets {
+            let res = c.get(format!("{url}/{path}")).send().await.unwrap();
             assert_eq!(res.status().as_u16(), 200, "{path}");
-            assert_eq!(res.headers()["content-type"], content_type, "{path}");
+            if path.ends_with(".js") {
+                assert_eq!(res.headers()["content-type"], "text/javascript; charset=utf-8", "{path}");
+            } else if path.ends_with(".css") {
+                assert_eq!(res.headers()["content-type"], "text/css; charset=utf-8", "{path}");
+            }
             assert_eq!(res.headers()["cache-control"], "no-cache", "{path}");
             assert_eq!(
                 res.headers()["content-security-policy"],

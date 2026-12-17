@@ -1,4 +1,4 @@
-import test from "node:test";
+import { test } from "bun:test";
 import assert from "node:assert/strict";
 import {
   applySuggestion,
@@ -9,9 +9,10 @@ import {
   paramsToPills,
   scopeCacheKey,
   textToPill,
-} from "./query.js";
+  type Pill,
+} from "./query";
 
-const roundTrip = (pills) => paramsToPills(pillsToParams(pills));
+const roundTrip = (pills: Pill[]) => paramsToPills(pillsToParams(pills));
 
 test("encodes one exact value per key", () => {
   const params = pillsToParams([{ key: "alertname", op: "=", values: ["NodeDown"] }]);
@@ -63,14 +64,14 @@ test("a single pipe value is split as OR", () => {
 });
 
 test("a literal pipe in a multi-value pill uses repeated keys", () => {
-  const pills = [{ key: "job", op: "|", values: ["a|b", "c"] }];
+  const pills: Pill[] = [{ key: "job", op: "|", values: ["a|b", "c"] }];
   const params = pillsToParams(pills);
   assert.deepEqual(params.getAll("job"), ["a|b", "c"]);
   assert.deepEqual(paramsToPills(params), pills);
 });
 
 test("a literal pipe in a negated multi-value pill prefixes every key", () => {
-  const pills = [{ key: "job", op: "!=", values: ["a|b", "c"] }];
+  const pills: Pill[] = [{ key: "job", op: "!=", values: ["a|b", "c"] }];
   const params = pillsToParams(pills);
   assert.deepEqual(params.getAll("job"), ["!a|b", "!c"]);
   assert.deepEqual(paramsToPills(params), pills);
@@ -121,12 +122,15 @@ test("stage 2 after = or !=, with the active segment after the last pipe", () =>
     selectedSegments: ["node"],
     activeSegment: "bla",
   });
-  assert.equal(parseInputState("label.env!=pr").op, "!=");
-  assert.equal(parseInputState("label.env!=pr").key, "label.env");
+  const negated = parseInputState("label.env!=pr");
+  assert.equal(negated.stage === "value" && negated.op, "!=");
+  assert.equal(negated.stage === "value" && negated.key, "label.env");
 });
 
 test("segments are trimmed and deduplicated; empty pipes are ignored", () => {
   const state = parseInputState("job= a | a || b|");
+  assert.equal(state.stage, "value");
+  if (state.stage !== "value") return;
   assert.deepEqual(state.selectedSegments, ["a", "b"]);
   assert.equal(state.activeSegment, "");
 });
@@ -164,11 +168,13 @@ test("incomplete text does not become a pill", () => {
 test("typed OR becomes a pill and encodes as the joined form", () => {
   const pill = textToPill("job=a|b");
   assert.deepEqual(pill, { key: "job", op: "|", values: ["a", "b"] });
-  assert.deepEqual(pillsToParams([pill]).getAll("job"), ["a|b"]);
+  assert.deepEqual(pillsToParams([pill!]).getAll("job"), ["a|b"]);
 });
 
 test("spaces around the operator and value are trimmed", () => {
   const state = parseInputState("state = FIRING ");
+  assert.equal(state.stage, "value");
+  if (state.stage !== "value") return;
   assert.equal(state.key, "state");
   assert.equal(state.op, "=");
   assert.equal(state.activeSegment, "FIRING");
@@ -178,6 +184,8 @@ test("spaces around the operator and value are trimmed", () => {
 
 test("after a pipe, the already selected value is in selectedSegments", () => {
   const state = parseInputState("job=node|");
+  assert.equal(state.stage, "value");
+  if (state.stage !== "value") return;
   assert.deepEqual(state.selectedSegments, ["node"]);
   assert.equal(state.activeSegment, "");
 });

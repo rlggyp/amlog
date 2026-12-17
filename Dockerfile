@@ -1,3 +1,12 @@
+FROM oven/bun:1 AS web-builder
+WORKDIR /app/web
+
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
+
+COPY web/ ./
+RUN bun run build
+
 FROM rust:slim AS builder
 WORKDIR /app
 
@@ -5,7 +14,7 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
-COPY web/ ./web/
+COPY --from=web-builder /app/web/dist ./web/dist/
 
 RUN cargo build --release
 

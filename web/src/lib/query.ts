@@ -1,4 +1,21 @@
-// Pure pill <-> query conversion. No DOM, so it runs under node --test.
+// Pure pill <-> query conversion. No DOM, so it runs under bun test.
+
+export type PillOp = "=" | "|" | "!=";
+export interface Pill {
+  key: string;
+  op: PillOp;
+  values: string[];
+}
+export type InputState =
+  | { stage: "key"; keyQuery: string }
+  | {
+      stage: "value";
+      key: string;
+      op: "=" | "!=";
+      head: string;
+      selectedSegments: string[];
+      activeSegment: string;
+    };
 
 // Paging, time, view and CSV-only parameters are never pills.
 export const NON_PILL_PARAMS = new Set([
@@ -12,33 +29,33 @@ export const NON_PILL_PARAMS = new Set([
   "annotations",
 ]);
 
-function splitOr(raw) {
+function splitOr(raw: string): string[] {
   return raw
     .split("|")
     .map((s) => s.trim())
     .filter((s) => s !== "");
 }
 
-function parseEpoch(raw) {
+function parseEpoch(raw: string | null): number | null {
   if (raw == null || raw === "") return null;
   const value = Number(raw);
   return Number.isFinite(value) ? value : null;
 }
 
 // Keeps a missing side of a custom window as null instead of epoch 0.
-export function parseWindow(params) {
+export function parseWindow(params: URLSearchParams): { from: number | null; to: number | null } {
   return { from: parseEpoch(params.get("from")), to: parseEpoch(params.get("to")) };
 }
 
 // Autocomplete keys are cached per tab + preset, not per session. Presets use
 // "now", so including from/to would make every lookup a miss.
-export function scopeCacheKey(tab, range) {
+export function scopeCacheKey(tab: string, range: string | null): string {
   return tab === "active" ? "active" : `history:${range ?? "custom"}`;
 }
 
 // A pill with one value containing "|" must repeat the key: the server only
 // splits on "|" when it is the sole value for a key.
-export function pillsToParams(pills) {
+export function pillsToParams(pills: Pill[]): URLSearchParams {
   const params = new URLSearchParams();
   for (const pill of pills) {
     const key = pill.key;
@@ -73,7 +90,7 @@ export function pillsToParams(pills) {
 // Smart input: stage "key" until an operator is typed, then stage "value".
 // `head` is the text before the active segment, so a suggestion can replace
 // only that segment.
-export function parseInputState(text) {
+export function parseInputState(text: string): InputState {
   const m = /^([^=]*?)(!=|=)(.*)$/s.exec(text);
   if (!m) return { stage: "key", keyQuery: text.trim() };
 
@@ -89,7 +106,7 @@ export function parseInputState(text) {
   return {
     stage: "value",
     key: m[1].trim(),
-    op: m[2],
+    op: m[2] as "=" | "!=",
     head: text.slice(0, valueStart + lastPipe + 1),
     selectedSegments: [...new Set(selected)],
     activeSegment: rawValue.slice(lastPipe + 1).trim(),
@@ -98,28 +115,28 @@ export function parseInputState(text) {
 
 // Stage 1 replaces the whole text with "<key>=". Stage 2 keeps everything before
 // the active segment, so earlier pipe segments survive.
-export function applySuggestion(text, suggestion) {
+export function applySuggestion(text: string, suggestion: string): string {
   const state = parseInputState(text);
   return state.stage === "key" ? `${suggestion}=` : state.head + suggestion;
 }
 
 // shortcut: values containing "|" cannot round-trip through typed text (the
 // pipe is read as a separator). Add escaping when the smart input needs them.
-export function pillToText(pill) {
+export function pillToText(pill: Pill): string {
   return `${pill.key}${pill.op === "!=" ? "!=" : "="}${pill.values.join("|")}`;
 }
 
-export function textToPill(text) {
+export function textToPill(text: string): Pill | null {
   const state = parseInputState(text);
   if (state.stage !== "value" || !state.key) return null;
   const values = [...new Set([...state.selectedSegments, state.activeSegment])].filter((v) => v !== "");
   if (values.length === 0) return null;
-  const op = state.op === "!=" ? "!=" : values.length > 1 ? "|" : "=";
+  const op: PillOp = state.op === "!=" ? "!=" : values.length > 1 ? "|" : "=";
   return { key: state.key, op, values };
 }
 
-export function paramsToPills(params) {
-  const groups = new Map();
+export function paramsToPills(params: URLSearchParams): Pill[] {
+  const groups = new Map<string, string[]>();
   for (const [key, value] of params) {
     if (NON_PILL_PARAMS.has(key)) continue;
     const list = groups.get(key) ?? [];
@@ -127,7 +144,7 @@ export function paramsToPills(params) {
     groups.set(key, list);
   }
 
-  const pills = [];
+  const pills: Pill[] = [];
   for (const [key, raws] of groups) {
     if (raws.length === 1) {
       let raw = raws[0];
